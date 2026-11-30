@@ -3,7 +3,7 @@
 # Recursively finds Windows shortcut (.lnk) files under a search root and rewrites
 # paths that begin with one prefix so they begin with another. A prefix can be a
 # whole drive (X:\ -> P:\) or a full folder path
-# (C:\Users\jfantin\Documents\Archive\ -> P:\test\).
+# (C:\Users\<user>\Documents\Archive\ -> P:\test\).
 #
 # Input:
 #   At startup the script prompts for the search location, the old path/drive, and
