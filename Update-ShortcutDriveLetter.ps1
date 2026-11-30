@@ -1,16 +1,20 @@
-# Shortcut Drive Remapper (v1.1)
+# Shortcut Path Remapper (v1.4)
 #
 # Recursively finds Windows shortcut (.lnk) files under a search root and rewrites
-# paths that begin with one drive letter so they begin with another (e.g. X:\ -> P:\).
+# paths that begin with one prefix so they begin with another. A prefix can be a
+# whole drive (X:\ -> P:\) or a full folder path
+# (C:\Users\jfantin\Documents\Archive\ -> P:\test\).
 #
 # Input:
-#   At startup the script prompts for the search location, the old drive letter, and
-#   the new drive letter. Press Enter at any prompt to accept the default in [brackets].
-#   Drive letters may be typed as P, P:, or P:\ and are normalized to the form P:.
+#   At startup the script prompts for the search location, the old path/drive, and
+#   the new path/drive. Press Enter at any prompt to accept the default in [brackets].
+#   Drive letters may be typed as P, P:, or P:\. Full paths (C:\folder\sub or
+#   \\server\share\sub) are also accepted. Prefixes are normalized to end with a
+#   backslash, and only whole folder names match (C:\foo will not match C:\foobar).
 #
 # Scope:
-#   - By default ONLY TargetPath is changed.
-#   - WorkingDirectory and IconLocation can be enabled separately in the configuration.
+#   - TargetPath and WorkingDirectory ("Start in") are changed by default.
+#   - IconLocation can be enabled separately in the configuration.
 #   - Arguments, hotkeys, window style, and description are never modified.
 #
 # Safety features:
@@ -26,6 +30,8 @@
 #
 # Output (in a timestamped folder under $OutputBase):
 #   changes.csv   one row per property change, scan error, or failure
+#   errors.txt    plain-text list of every failure and the reason (created only when
+#                 something fails; one line per problem, flushed as it happens)
 #   backup\       copies of modified shortcuts, mirroring their folder paths under $Root
 #
 # Exit codes:
@@ -37,17 +43,18 @@ $ErrorActionPreference = "Continue"
 
 # ---------------- CONFIGURATION ----------------
 
-# Defaults offered at the startup prompts (press Enter to accept)
-$DefaultRoot     = "D:\"
-$DefaultOldDrive = "X:"
-$DefaultNewDrive = "P:"
+# Defaults offered at the startup prompts (press Enter to accept).
+# Old/New can be a drive ("X:") or a full folder path ("C:\Users\me\Docs\").
+$DefaultRoot = "D:\"
+$DefaultOld  = "X:"
+$DefaultNew  = "P:"
 
 # Preview only. Set to $false once the dry-run output looks right.
 $DryRun = $true
 
 # Which shortcut properties to remap
 $RemapTarget           = $true
-$RemapWorkingDirectory = $false
+$RemapWorkingDirectory = $true    # "Start in" field
 $RemapIcon             = $false
 
 # Base folder for backups and CSV logs (each run creates its own timestamped subfolder).
@@ -71,12 +78,16 @@ $script:ScanErrors     = 0
 $StartTime = Get-Date
 $Stamp     = $StartTime.ToString('yyyyMMdd-HHmmss')
 $OutDir    = Join-Path $OutputBase $Stamp
-$OutputBaseFull = [System.IO.Path]::GetFullPath($OutputBase).TrimEnd('\') + '\'
 # Output base as a full path with a trailing backslash, used to exclude it from scans
 $OutputBaseFull = [System.IO.Path]::GetFullPath($OutputBase).TrimEnd('\') + '\'
 $BackupDir = Join-Path $OutDir 'backup'
 $LogPath   = Join-Path $OutDir 'changes.csv'
 $script:LogWriter = $null
+$script:ErrWriter = $null
+$ErrorPath = Join-Path $OutDir 'errors.txt'
+$script:LastBackupError  = ''
+$script:LastRestoreError = ''
+$script:ErrorEntries     = 0
 
 # Logging (console)
 function Write-Info       { param([string]$Message) Write-Host "[INFO] $Message" -ForegroundColor Cyan }
@@ -99,10 +110,29 @@ function Add-LogRow {
     try { $script:LogWriter.WriteLine(($fields -join ',')) } catch { }
 }
 
-# Returns the remapped path, or $null if the value does not start with the old drive.
+# Plain-text error log. The file is created on the first entry, so a clean run
+# leaves no errors.txt. Format: timestamp | STAGE | shortcut or folder | reason
+function Add-ErrorEntry {
+    param([string]$Stage, [string]$Path, [string]$Reason)
+    $script:ErrorEntries++
+    try {
+        if ($null -eq $script:ErrWriter) {
+            $utf8 = New-Object System.Text.UTF8Encoding($true)
+            $script:ErrWriter = New-Object System.IO.StreamWriter($ErrorPath, $true, $utf8)
+            $script:ErrWriter.AutoFlush = $true
+        }
+        $line = '{0} | {1} | {2} | {3}' -f (Get-Date).ToString('s'), $Stage, $Path, ($Reason -replace '\s+', ' ')
+        $script:ErrWriter.WriteLine($line)
+    } catch { }
+}
+
+# Returns the remapped path, or $null if the value does not start with the old prefix.
+# Also handles a value that is exactly the old folder with no trailing backslash
+# (e.g. a "Start in" of "X:" or "C:\Users\me\Docs").
 function Convert-DrivePath {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    if ($Value -ieq $OldBare) { return $NewBare }     # exact folder, no trailing slash
     if ($Value.StartsWith($OldPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         return $NewPrefix + $Value.Substring($OldPrefix.Length)
     }
@@ -140,10 +170,14 @@ function Backup-Shortcut {
 
         $h1 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
         $h2 = (Get-FileHash -LiteralPath $backupPath    -Algorithm SHA256 -ErrorAction Stop).Hash
-        if ($h1 -ne $h2) { return $null }
+        if ($h1 -ne $h2) {
+            $script:LastBackupError = 'Backup copy did not match the original (SHA-256 mismatch)'
+            return $null
+        }
         return $backupPath
     }
     catch {
+        $script:LastBackupError = $_.Exception.Message
         Write-Host "       Backup error: $($_.Exception.Message)"
         return $null
     }
@@ -159,9 +193,13 @@ function Restore-Shortcut {
         Copy-Item -LiteralPath $BackupPath -Destination $File.FullName -Force -ErrorAction Stop
         $h1 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
         $h2 = (Get-FileHash -LiteralPath $BackupPath    -Algorithm SHA256 -ErrorAction Stop).Hash
-        if ($h1 -ne $h2) { return $false }
+        if ($h1 -ne $h2) {
+            $script:LastRestoreError = 'Restored file did not match the backup (SHA-256 mismatch)'
+            return $false
+        }
     }
     catch {
+        $script:LastRestoreError = $_.Exception.Message
         Write-Host "       Restore error: $($_.Exception.Message)"
         return $false
     }
@@ -182,17 +220,22 @@ function Restore-Shortcut {
 
 # ---------------- PROMPTS ----------------
 
-# Prompts for a drive letter. Accepts P, P:, or P:\ and returns it as "P:".
-function Read-DriveLetter {
+# Prompts for a drive or a full folder path and returns it with a trailing backslash.
+# Accepts P, P:, P:\ (returned as "P:\"), or a path such as C:\Users\me\Docs or
+# \\server\share\folder (returned with a trailing backslash added).
+function Read-PathPrefix {
     param([string]$Prompt, [string]$Default)
     while ($true) {
         $answer = Read-Host "$Prompt [$Default]"
         if ([string]::IsNullOrWhiteSpace($answer)) { $answer = $Default }
         $answer = $answer.Trim().Trim('"')
         if ($answer -match '^([A-Za-z]):?\\?$') {
-            return ($Matches[1].ToUpper() + ':')
+            return ($Matches[1].ToUpper() + ':\')
         }
-        Write-ErrorLog "Enter a single drive letter, for example P or P:"
+        if ($answer -match '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') {
+            return ($answer.TrimEnd('\') + '\')
+        }
+        Write-ErrorLog "Enter a drive letter (P or P:) or a full path (C:\folder\sub or \\server\share\sub)"
     }
 }
 
@@ -216,24 +259,25 @@ function Read-RootPath {
 
 Write-Host ""
 Write-Host "========================================"
-Write-Host "       SHORTCUT DRIVE REMAPPER v1.1"
+Write-Host "       SHORTCUT PATH REMAPPER v1.4"
 Write-Host "========================================"
 Write-Host ""
 
 Write-Host "Press Enter at a prompt to accept the default shown in [brackets]."
 Write-Host ""
 
-$Root      = Read-RootPath    "Search location"                                          $DefaultRoot
-$OldDrive  = Read-DriveLetter "Old drive (shortcuts pointing here will be changed)"      $DefaultOldDrive
-$NewDrive  = Read-DriveLetter "New drive"                                                $DefaultNewDrive
+$Root      = Read-RootPath   "Search location"                                                  $DefaultRoot
+$OldPrefix = Read-PathPrefix "Old drive or path (shortcuts pointing here will be changed)"      $DefaultOld
+$NewPrefix = Read-PathPrefix "New drive or path"                                                $DefaultNew
 
-$OldPrefix = $OldDrive.TrimEnd('\') + '\'
-$NewPrefix = $NewDrive.TrimEnd('\') + '\'
+# Same prefixes without the trailing backslash, for matching an exact folder value
+$OldBare = $OldPrefix.TrimEnd('\')
+$NewBare = $NewPrefix.TrimEnd('\')
 
 Write-Host ""
 Write-Info "Search location: $Root"
-Write-Info "Old drive:       $OldPrefix"
-Write-Info "New drive:       $NewPrefix"
+Write-Info "Old path:        $OldPrefix"
+Write-Info "New path:        $NewPrefix"
 Write-Info "Dry run:         $DryRun"
 Write-Info "Remap:           Target=$RemapTarget WorkingDir=$RemapWorkingDirectory Icon=$RemapIcon"
 Write-Info "Output folder:   $OutDir"
@@ -244,14 +288,14 @@ if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
     exit 1
 }
 
-if ($OldPrefix -notmatch '^[A-Za-z]:\\$' -or
-    $NewPrefix -notmatch '^[A-Za-z]:\\$') {
-    Write-ErrorLog "Invalid drive letter configuration."
+if ($OldPrefix -notmatch '^([A-Za-z]:\\|\\\\)' -or
+    $NewPrefix -notmatch '^([A-Za-z]:\\|\\\\)') {
+    Write-ErrorLog "Invalid path configuration."
     exit 1
 }
 
 if ($OldPrefix -ieq $NewPrefix) {
-    Write-ErrorLog "Old and new drives are identical."
+    Write-ErrorLog "Old and new paths are identical."
     exit 1
 }
 
@@ -313,6 +357,7 @@ try {
         $script:ScanErrors++
         $target = if ($err.TargetObject) { [string]$err.TargetObject } else { '(unknown)' }
         Add-LogRow $target 'ScanError' '' '' $err.Exception.Message
+        Add-ErrorEntry 'SCAN ERROR' $target $err.Exception.Message
         Write-ErrorLog "Could not access: $target"
     }
 
@@ -388,7 +433,8 @@ try {
             $BackupPath = Backup-Shortcut $File
             if (-not $BackupPath) {
                 $script:Failed++
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New 'BackupFailed - shortcut NOT modified' }
+                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "BackupFailed - shortcut NOT modified ($($script:LastBackupError))" }
+                Add-ErrorEntry 'BACKUP FAILED (shortcut not modified)' $File.FullName $script:LastBackupError
                 Write-ErrorLog "Backup failed. Shortcut was NOT modified."
                 Write-Host ""
                 continue
@@ -424,15 +470,18 @@ try {
             # --- Save or verification failed: restore the original from backup ---
             $script:Failed++
             Write-ErrorLog $Problem
+            Add-ErrorEntry 'SAVE/VERIFY FAILED' $File.FullName $Problem
             Write-Info "Restoring original shortcut from backup..."
 
             if (Restore-Shortcut $File $BackupPath $Meta) {
                 $script:RolledBack++
+                Add-ErrorEntry 'ROLLED BACK (original restored)' $File.FullName $Problem
                 foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "RolledBack ($Problem)" }
                 Write-WarningLog "Original shortcut restored."
             }
             else {
                 $script:RollbackFailed++
+                Add-ErrorEntry 'ROLLBACK FAILED (restore manually)' $File.FullName "Backup: $BackupPath. Restore error: $($script:LastRestoreError). Original problem: $Problem"
                 foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "ROLLBACK FAILED - restore manually from $BackupPath ($Problem)" }
                 Write-ErrorLog "ROLLBACK FAILED. Restore manually from: $BackupPath"
             }
@@ -441,6 +490,7 @@ try {
         catch {
             $script:Failed++
             Add-LogRow $File.FullName '-' '' '' "Error: $($_.Exception.Message)"
+            Add-ErrorEntry 'PROCESSING ERROR' $File.FullName $_.Exception.Message
             Write-ErrorLog "Could not process shortcut."
             Write-Host "       $($_.Exception.Message)"
             Write-Host ""
@@ -450,6 +500,7 @@ try {
 catch {
     Write-ErrorLog "Unexpected error during scan: $($_.Exception.Message)"
     Add-LogRow '-' 'FatalError' '' '' $_.Exception.Message
+    Add-ErrorEntry 'FATAL ERROR' '-' $_.Exception.Message
 }
 finally {
     if ($Shell) {
@@ -458,6 +509,10 @@ finally {
     if ($script:LogWriter) {
         $script:LogWriter.Flush()
         $script:LogWriter.Close()
+    }
+    if ($script:ErrWriter) {
+        $script:ErrWriter.Flush()
+        $script:ErrWriter.Close()
     }
 }
 
@@ -471,7 +526,7 @@ Write-Host "             FINAL SUMMARY"
 Write-Host "========================================"
 
 Write-Host "Search location:      $Root"
-Write-Host "Drive replacement:    $OldPrefix -> $NewPrefix"
+Write-Host "Path replacement:     $OldPrefix -> $NewPrefix"
 Write-Host ""
 
 Write-Host "Shortcuts scanned:    $script:Scanned"
@@ -490,6 +545,9 @@ Write-Host "Inaccessible paths:   $script:ScanErrors" -ForegroundColor Yellow
 
 Write-Host ""
 Write-Host "CSV log:              $LogPath"
+if ($script:ErrorEntries -gt 0) {
+    Write-Host "Error log:            $ErrorPath ($($script:ErrorEntries) entries)" -ForegroundColor Red
+}
 if (-not $DryRun -and ($script:Updated + $script:Failed) -gt 0) {
     Write-Host "Backups:              $BackupDir"
 }
