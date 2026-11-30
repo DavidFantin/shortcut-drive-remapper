@@ -1,4 +1,4 @@
-# Shortcut Path Remapper (v1.4)
+# Shortcut Path Remapper (v1.4.1)
 #
 # Recursively finds Windows shortcut (.lnk) files under a search root and rewrites
 # paths that begin with one prefix so they begin with another. A prefix can be a
@@ -32,7 +32,7 @@
 #   changes.csv   one row per property change, scan error, or failure
 #   errors.txt    plain-text list of every failure and the reason (created only when
 #                 something fails; one line per problem, flushed as it happens)
-#   backup\       copies of modified shortcuts, mirroring their folder paths under $Root
+#   backup\       flat, sequentially named copies; changes.csv maps each original path to its backup
 #
 # Exit codes:
 #   0 = clean run
@@ -86,6 +86,8 @@ $script:LogWriter = $null
 $script:ErrWriter = $null
 $ErrorPath = Join-Path $OutDir 'errors.txt'
 $script:LastBackupError  = ''
+$script:LastBackupPath   = ''
+$script:BackupSequence   = 0
 $script:LastRestoreError = ''
 $script:ErrorEntries     = 0
 
@@ -102,10 +104,10 @@ function ConvertTo-CsvField {
 }
 
 function Add-LogRow {
-    param($Shortcut, $Property, $Old, $New, $Status)
+    param($Shortcut, $Property, $Old, $New, $Status, $BackupFile = '')
     if ($null -eq $script:LogWriter) { return }
     $fields = @(
-        (Get-Date).ToString('s'), $Shortcut, $Property, $Old, $New, $Status
+        (Get-Date).ToString('s'), $Shortcut, $Property, $Old, $New, $Status, $BackupFile
     ) | ForEach-Object { ConvertTo-CsvField $_ }
     try { $script:LogWriter.WriteLine(($fields -join ',')) } catch { }
 }
@@ -156,16 +158,21 @@ function Convert-IconLocation {
     return $newPath + $index
 }
 
-# Copies a shortcut into the backup folder (mirroring its path under $Root) and
-# verifies the copy by SHA-256 hash.
+# Copies a shortcut into a flat backup folder using a sequential filename,
+# then verifies the copy by SHA-256 hash. The original path is recorded in changes.csv.
 # Returns the backup path on success, $null on failure.
 function Backup-Shortcut {
     param([System.IO.FileInfo]$File)
+
+    $script:LastBackupError = ''
+    $script:LastBackupPath = ''
+    $script:BackupSequence++
+    $backupName = '{0:D6}.lnk' -f $script:BackupSequence
+    $backupPath = Join-Path $BackupDir $backupName
+    $script:LastBackupPath = $backupPath
+
     try {
-        $relative     = $File.FullName.Substring($RootTrimmed.Length).TrimStart('\')
-        $backupPath   = Join-Path $BackupDir $relative
-        $backupFolder = Split-Path -Parent $backupPath
-        New-Item -ItemType Directory -Path $backupFolder -Force -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction Stop | Out-Null
         Copy-Item -LiteralPath $File.FullName -Destination $backupPath -Force -ErrorAction Stop
 
         $h1 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
@@ -259,7 +266,7 @@ function Read-RootPath {
 
 Write-Host ""
 Write-Host "========================================"
-Write-Host "       SHORTCUT PATH REMAPPER v1.4"
+Write-Host "       SHORTCUT PATH REMAPPER v1.4.1"
 Write-Host "========================================"
 Write-Host ""
 
@@ -314,7 +321,7 @@ try {
     $utf8 = New-Object System.Text.UTF8Encoding($true)
     $script:LogWriter = New-Object System.IO.StreamWriter($LogPath, $false, $utf8)
     $script:LogWriter.AutoFlush = $true
-    $script:LogWriter.WriteLine('"Timestamp","Shortcut","Property","OldValue","NewValue","Status"')
+    $script:LogWriter.WriteLine('"Timestamp","Shortcut","Property","OldValue","NewValue","Status","BackupFile"')
 }
 catch {
     Write-ErrorLog "Could not create output folder or log: $OutDir"
@@ -334,8 +341,6 @@ catch {
     exit 1
 }
 
-# Search root without a trailing backslash; used to compute relative backup paths
-$RootTrimmed = $Root.TrimEnd('\')
 
 # ---------------- SCAN ----------------
 
@@ -433,8 +438,8 @@ try {
             $BackupPath = Backup-Shortcut $File
             if (-not $BackupPath) {
                 $script:Failed++
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "BackupFailed - shortcut NOT modified ($($script:LastBackupError))" }
-                Add-ErrorEntry 'BACKUP FAILED (shortcut not modified)' $File.FullName $script:LastBackupError
+                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "BackupFailed - shortcut NOT modified ($($script:LastBackupError))" ([System.IO.Path]::GetFileName($script:LastBackupPath)) }
+                Add-ErrorEntry 'BACKUP FAILED (shortcut not modified)' $File.FullName "$($script:LastBackupError); attempted backup: $($script:LastBackupPath)"
                 Write-ErrorLog "Backup failed. Shortcut was NOT modified."
                 Write-Host ""
                 continue
@@ -461,7 +466,7 @@ try {
 
             if (-not $Problem) {
                 $script:Updated++
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New 'Updated' }
+                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New 'Updated' ([System.IO.Path]::GetFileName($BackupPath)) }
                 Write-Success "Shortcut successfully updated."
                 Write-Host ""
                 continue
@@ -476,13 +481,13 @@ try {
             if (Restore-Shortcut $File $BackupPath $Meta) {
                 $script:RolledBack++
                 Add-ErrorEntry 'ROLLED BACK (original restored)' $File.FullName $Problem
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "RolledBack ($Problem)" }
+                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "RolledBack ($Problem)" ([System.IO.Path]::GetFileName($BackupPath)) }
                 Write-WarningLog "Original shortcut restored."
             }
             else {
                 $script:RollbackFailed++
                 Add-ErrorEntry 'ROLLBACK FAILED (restore manually)' $File.FullName "Backup: $BackupPath. Restore error: $($script:LastRestoreError). Original problem: $Problem"
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "ROLLBACK FAILED - restore manually from $BackupPath ($Problem)" }
+                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "ROLLBACK FAILED - restore manually ($Problem)" ([System.IO.Path]::GetFileName($BackupPath)) }
                 Write-ErrorLog "ROLLBACK FAILED. Restore manually from: $BackupPath"
             }
             Write-Host ""
@@ -544,7 +549,7 @@ Write-Host "  ROLLBACK FAILED:    $script:RollbackFailed" -ForegroundColor Red
 Write-Host "Inaccessible paths:   $script:ScanErrors" -ForegroundColor Yellow
 
 Write-Host ""
-Write-Host "CSV log:              $LogPath"
+Write-Host "CSV log:              $LogPath (includes original-to-backup filename mapping)"
 if ($script:ErrorEntries -gt 0) {
     Write-Host "Error log:            $ErrorPath ($($script:ErrorEntries) entries)" -ForegroundColor Red
 }
