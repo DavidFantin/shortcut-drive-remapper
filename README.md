@@ -7,7 +7,7 @@ A prefix can be a whole drive or a full folder path:
 | Old | New |
 | --- | --- |
 | `X:\` | `P:\` |
-| `C:\Users\<users>\Documents\Archive\` | `P:\test\` |
+| `C:\Users\<user>\Documents\Archive\` | `P:\test\` |
 | `\\oldserver\share\` | `\\newserver\share\` |
 
 **Version:** 1.4.2
