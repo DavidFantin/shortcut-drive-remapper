@@ -1,4 +1,4 @@
-# Shortcut Path Remapper (v1.4.1)
+# Shortcut Path Remapper (v1.4.2)
 #
 # Recursively finds Windows shortcut (.lnk) files under a search root and rewrites
 # paths that begin with one prefix so they begin with another. A prefix can be a
@@ -22,17 +22,21 @@
 #   - Before a shortcut is modified, its attributes and timestamps are recorded and
 #     the file is backed up and verified by SHA-256 hash. If the backup fails, the
 #     shortcut is left untouched.
+#   - After a successful update, the original attributes and timestamps are reapplied
+#     so "Date modified" does not change. If that step fails, the update is kept and
+#     the problem is noted in the Status column of changes.csv.
 #   - If saving or verification fails, the original file is restored from the backup,
 #     verified by hash, and its recorded attributes and timestamps are reapplied.
-#   - The CSV log is flushed after every row, so it survives an interrupted run.
+#   - The CSV log and manifest are flushed after every row, so they survive an interrupted run.
 #   - Folders that cannot be scanned are logged and reported, not silently ignored.
 #   - Verbose per-shortcut console output.
 #
 # Output (in a timestamped folder under $OutputBase):
-#   changes.csv   one row per property change, scan error, or failure
-#   errors.txt    plain-text list of every failure and the reason (created only when
-#                 something fails; one line per problem, flushed as it happens)
-#   backup\       flat, sequentially named copies; changes.csv maps each original path to its backup
+#   changes.csv          one row per property change, scan error, or failure
+#   backup-manifest.csv  maps each backed-up shortcut to its backup file, SHA-256, and metadata
+#   errors.txt           plain-text list of every failure and the reason (created only when
+#                        something fails; one line per problem, flushed as it happens)
+#   backup\              flat, sequentially named copies; changes.csv maps each original path to its backup
 #
 # Exit codes:
 #   0 = clean run
@@ -80,11 +84,24 @@ $Stamp     = $StartTime.ToString('yyyyMMdd-HHmmss')
 $OutDir    = Join-Path $OutputBase $Stamp
 # Output base as a full path with a trailing backslash, used to exclude it from scans
 $OutputBaseFull = [System.IO.Path]::GetFullPath($OutputBase).TrimEnd('\') + '\'
-$BackupDir = Join-Path $OutDir 'backup'
-$LogPath   = Join-Path $OutDir 'changes.csv'
-$script:LogWriter = $null
-$script:ErrWriter = $null
-$ErrorPath = Join-Path $OutDir 'errors.txt'
+$BackupDir      = Join-Path $OutDir 'backup'
+$script:BackupDirReady = $false
+$LogPath        = Join-Path $OutDir 'changes.csv'
+$ManifestPath   = Join-Path $OutDir 'backup-manifest.csv'
+$ErrorPath      = Join-Path $OutDir 'errors.txt'
+
+$script:LogWriter      = $null
+$script:ManifestWriter = $null
+$script:ErrWriter      = $null
+
+$script:LogWriteFailed      = $false
+$script:ManifestWriteFailed = $false
+$script:ErrorLogWriteFailed = $false
+
+$script:LogWriteError      = ''
+$script:ManifestWriteError = ''
+$script:ErrorLogWriteError = ''
+
 $script:LastBackupError  = ''
 $script:LastBackupPath   = ''
 $script:BackupSequence   = 0
@@ -97,6 +114,19 @@ function Write-Success    { param([string]$Message) Write-Host "[OK]   $Message"
 function Write-WarningLog { param([string]$Message) Write-Host "[SKIP] $Message" -ForegroundColor Yellow }
 function Write-ErrorLog   { param([string]$Message) Write-Host "[FAIL] $Message" -ForegroundColor Red }
 
+function Release-ComObject {
+    param($Obj)
+    if ($null -ne $Obj -and [System.Runtime.InteropServices.Marshal]::IsComObject($Obj)) {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Obj) } catch { }
+    }
+}
+
+function Get-MetadataFields {
+    param($Meta)
+    if ($null -eq $Meta) { return '' }
+    return "Attr=$($Meta.Attributes);Created=$($Meta.Created.ToString('o'));Written=$($Meta.Written.ToString('o'));Accessed=$($Meta.Accessed.ToString('o'))"
+}
+
 # Logging (CSV, flushed on every row)
 function ConvertTo-CsvField {
     param($Value)
@@ -104,12 +134,44 @@ function ConvertTo-CsvField {
 }
 
 function Add-LogRow {
-    param($Shortcut, $Property, $Old, $New, $Status, $BackupFile = '')
-    if ($null -eq $script:LogWriter) { return }
+    param($Shortcut, $Property, $Old, $New, $Status, $BackupFile = '', $MetadataSummary = '')
+    if ($null -eq $script:LogWriter) { return $false }
     $fields = @(
-        (Get-Date).ToString('s'), $Shortcut, $Property, $Old, $New, $Status, $BackupFile
+        (Get-Date).ToString('s'), $Shortcut, $Property, $Old, $New, $Status, $BackupFile, $MetadataSummary
     ) | ForEach-Object { ConvertTo-CsvField $_ }
-    try { $script:LogWriter.WriteLine(($fields -join ',')) } catch { }
+    try {
+        $script:LogWriter.WriteLine(($fields -join ','))
+        return $true
+    }
+    catch {
+        $script:LogWriteFailed = $true
+        $script:LogWriteError  = $_.Exception.Message
+        return $false
+    }
+}
+
+function Add-ManifestRow {
+    param([string]$OriginalPath, [string]$BackupFile, [string]$Sha256, $Meta)
+    if ($null -eq $script:ManifestWriter) { return $false }
+    $fields = @(
+        (Get-Date).ToString('s'),
+        $OriginalPath,
+        $BackupFile,
+        $Sha256,
+        $Meta.Attributes,
+        $Meta.Created.ToString('o'),
+        $Meta.Written.ToString('o'),
+        $Meta.Accessed.ToString('o')
+    ) | ForEach-Object { ConvertTo-CsvField $_ }
+    try {
+        $script:ManifestWriter.WriteLine(($fields -join ','))
+        return $true
+    }
+    catch {
+        $script:ManifestWriteFailed = $true
+        $script:ManifestWriteError  = $_.Exception.Message
+        return $false
+    }
 }
 
 # Plain-text error log. The file is created on the first entry, so a clean run
@@ -125,7 +187,11 @@ function Add-ErrorEntry {
         }
         $line = '{0} | {1} | {2} | {3}' -f (Get-Date).ToString('s'), $Stage, $Path, ($Reason -replace '\s+', ' ')
         $script:ErrWriter.WriteLine($line)
-    } catch { }
+    }
+    catch {
+        $script:ErrorLogWriteFailed = $true
+        $script:ErrorLogWriteError  = $_.Exception.Message
+    }
 }
 
 # Returns the remapped path, or $null if the value does not start with the old prefix.
@@ -141,14 +207,21 @@ function Convert-DrivePath {
     return $null
 }
 
-# Icon locations look like "X:\path\file.dll,3". Split on the LAST comma.
+# Icon locations look like "X:\path\file.dll,3". Split on the LAST comma only when
+# the trailing segment is a valid icon index (optional minus sign followed by digits).
 function Convert-IconLocation {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
     $idx = $Value.LastIndexOf(',')
     if ($idx -ge 0) {
-        $path  = $Value.Substring(0, $idx)
-        $index = $Value.Substring($idx)          # includes the comma
+        $candidateIndex = $Value.Substring($idx + 1).Trim()
+        if ($candidateIndex -match '^-?\d+$') {
+            $path  = $Value.Substring(0, $idx)
+            $index = ',' + $candidateIndex
+        } else {
+            $path  = $Value
+            $index = ',0'
+        }
     } else {
         $path  = $Value
         $index = ',0'
@@ -158,30 +231,61 @@ function Convert-IconLocation {
     return $newPath + $index
 }
 
+function Get-FileHashHex {
+    param([string]$LiteralPath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::Open($LiteralPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToUpperInvariant()
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Ensure-BackupDirectory {
+    if (-not $script:BackupDirReady) {
+        New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction Stop | Out-Null
+        $script:BackupDirReady = $true
+    }
+}
+
 # Copies a shortcut into a flat backup folder using a sequential filename,
-# then verifies the copy by SHA-256 hash. The original path is recorded in changes.csv.
-# Returns the backup path on success, $null on failure.
+# then verifies the copy by SHA-256 hash. Returns backup info object or $null.
 function Backup-Shortcut {
-    param([System.IO.FileInfo]$File)
+    param([System.IO.FileInfo]$File, $Meta)
 
     $script:LastBackupError = ''
-    $script:LastBackupPath = ''
+    $script:LastBackupPath  = ''
     $script:BackupSequence++
     $backupName = '{0:D6}.lnk' -f $script:BackupSequence
     $backupPath = Join-Path $BackupDir $backupName
     $script:LastBackupPath = $backupPath
 
     try {
-        New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction Stop | Out-Null
+        Ensure-BackupDirectory
         Copy-Item -LiteralPath $File.FullName -Destination $backupPath -Force -ErrorAction Stop
 
-        $h1 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
-        $h2 = (Get-FileHash -LiteralPath $backupPath    -Algorithm SHA256 -ErrorAction Stop).Hash
+        $h1 = Get-FileHashHex -LiteralPath $File.FullName
+        $h2 = Get-FileHashHex -LiteralPath $backupPath
         if ($h1 -ne $h2) {
             $script:LastBackupError = 'Backup copy did not match the original (SHA-256 mismatch)'
             return $null
         }
-        return $backupPath
+
+        [void](Add-ManifestRow -OriginalPath $File.FullName -BackupFile $backupName -Sha256 $h2 -Meta $Meta)
+
+        return [pscustomobject]@{
+            Path = $backupPath
+            Name = $backupName
+            Hash = $h2
+        }
     }
     catch {
         $script:LastBackupError = $_.Exception.Message
@@ -190,16 +294,27 @@ function Backup-Shortcut {
     }
 }
 
+# Reapplies attributes and timestamps captured before modification.
+# Throws on failure; callers decide how to handle it.
+function Set-FileMetadata {
+    param([string]$Path, $Meta)
+    [System.IO.File]::SetAttributes($Path, [System.IO.FileAttributes]::Normal)
+    [System.IO.File]::SetCreationTimeUtc($Path,   $Meta.Created)
+    [System.IO.File]::SetLastWriteTimeUtc($Path,  $Meta.Written)
+    [System.IO.File]::SetLastAccessTimeUtc($Path, $Meta.Accessed)
+    [System.IO.File]::SetAttributes($Path, $Meta.Attributes)
+}
+
 # Restores a shortcut from its backup, verifies contents by hash, then reapplies the
 # original attributes and timestamps captured before modification.
 # Returns $true if the file contents were restored and verified.
-# A metadata problem alone prints a warning but does not count as a failed restore.
 function Restore-Shortcut {
     param([System.IO.FileInfo]$File, [string]$BackupPath, $Meta)
+    $script:LastRestoreError = ''
     try {
         Copy-Item -LiteralPath $BackupPath -Destination $File.FullName -Force -ErrorAction Stop
-        $h1 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
-        $h2 = (Get-FileHash -LiteralPath $BackupPath    -Algorithm SHA256 -ErrorAction Stop).Hash
+        $h1 = Get-FileHashHex -LiteralPath $File.FullName
+        $h2 = Get-FileHashHex -LiteralPath $BackupPath
         if ($h1 -ne $h2) {
             $script:LastRestoreError = 'Restored file did not match the backup (SHA-256 mismatch)'
             return $false
@@ -212,12 +327,7 @@ function Restore-Shortcut {
     }
 
     try {
-        # Clear attributes first so timestamps can be set even if the original was read-only
-        [System.IO.File]::SetAttributes($File.FullName, [System.IO.FileAttributes]::Normal)
-        [System.IO.File]::SetCreationTimeUtc($File.FullName,   $Meta.Created)
-        [System.IO.File]::SetLastWriteTimeUtc($File.FullName,  $Meta.Written)
-        [System.IO.File]::SetLastAccessTimeUtc($File.FullName, $Meta.Accessed)
-        [System.IO.File]::SetAttributes($File.FullName, $Meta.Attributes)
+        Set-FileMetadata -Path $File.FullName -Meta $Meta
     }
     catch {
         Write-WarningLog "Contents restored, but original timestamps/attributes could not be fully reapplied: $($_.Exception.Message)"
@@ -227,9 +337,6 @@ function Restore-Shortcut {
 
 # ---------------- PROMPTS ----------------
 
-# Prompts for a drive or a full folder path and returns it with a trailing backslash.
-# Accepts P, P:, P:\ (returned as "P:\"), or a path such as C:\Users\me\Docs or
-# \\server\share\folder (returned with a trailing backslash added).
 function Read-PathPrefix {
     param([string]$Prompt, [string]$Default)
     while ($true) {
@@ -246,8 +353,6 @@ function Read-PathPrefix {
     }
 }
 
-# Prompts for the search location and re-prompts until the folder exists.
-# A bare drive such as "X:" is treated as the drive root "X:\".
 function Read-RootPath {
     param([string]$Prompt, [string]$Default)
     while ($true) {
@@ -266,7 +371,7 @@ function Read-RootPath {
 
 Write-Host ""
 Write-Host "========================================"
-Write-Host "       SHORTCUT PATH REMAPPER v1.4.1"
+Write-Host "       SHORTCUT PATH REMAPPER v1.4.2"
 Write-Host "========================================"
 Write-Host ""
 
@@ -277,7 +382,6 @@ $Root      = Read-RootPath   "Search location"                                  
 $OldPrefix = Read-PathPrefix "Old drive or path (shortcuts pointing here will be changed)"      $DefaultOld
 $NewPrefix = Read-PathPrefix "New drive or path"                                                $DefaultNew
 
-# Same prefixes without the trailing backslash, for matching an exact folder value
 $OldBare = $OldPrefix.TrimEnd('\')
 $NewBare = $NewPrefix.TrimEnd('\')
 
@@ -315,16 +419,21 @@ if ($DryRun) {
     Write-WarningLog "DRY RUN ENABLED - No shortcuts will be modified."
 }
 
-# Output folder and incremental CSV log
+# Output folder and incremental CSV logs
 try {
     New-Item -ItemType Directory -Path $OutDir -Force -ErrorAction Stop | Out-Null
     $utf8 = New-Object System.Text.UTF8Encoding($true)
+
     $script:LogWriter = New-Object System.IO.StreamWriter($LogPath, $false, $utf8)
     $script:LogWriter.AutoFlush = $true
-    $script:LogWriter.WriteLine('"Timestamp","Shortcut","Property","OldValue","NewValue","Status","BackupFile"')
+    $script:LogWriter.WriteLine('"Timestamp","Shortcut","Property","OldValue","NewValue","Status","BackupFile","Metadata"')
+
+    $script:ManifestWriter = New-Object System.IO.StreamWriter($ManifestPath, $false, $utf8)
+    $script:ManifestWriter.AutoFlush = $true
+    $script:ManifestWriter.WriteLine('"Timestamp","OriginalPath","BackupFile","Sha256","Attributes","CreatedUtc","WrittenUtc","AccessedUtc"')
 }
 catch {
-    Write-ErrorLog "Could not create output folder or log: $OutDir"
+    Write-ErrorLog "Could not create output folder or logs: $OutDir"
     Write-ErrorLog $_.Exception.Message
     exit 1
 }
@@ -337,10 +446,11 @@ try {
 catch {
     Write-ErrorLog "Could not initialize Windows shortcut handler."
     Write-ErrorLog $_.Exception.Message
-    $script:LogWriter.Close()
+    foreach ($w in @($script:LogWriter, $script:ManifestWriter)) {
+        if ($null -ne $w) { try { $w.Dispose() } catch { } }
+    }
     exit 1
 }
-
 
 # ---------------- SCAN ----------------
 
@@ -357,11 +467,10 @@ try {
         }
     )
 
-    # Log inaccessible locations; shortcuts inside them are not processed
     foreach ($err in @($ScanErrs)) {
         $script:ScanErrors++
         $target = if ($err.TargetObject) { [string]$err.TargetObject } else { '(unknown)' }
-        Add-LogRow $target 'ScanError' '' '' $err.Exception.Message
+        [void](Add-LogRow $target 'ScanError' '' '' $err.Exception.Message)
         Add-ErrorEntry 'SCAN ERROR' $target $err.Exception.Message
         Write-ErrorLog "Could not access: $target"
     }
@@ -373,26 +482,27 @@ try {
         $script:Scanned++
         Write-Host "[$($script:Scanned)] $($File.FullName)"
 
+        $Shortcut = $null
+        $Verify   = $null
+
         try {
             $Shortcut = $Shell.CreateShortcut($File.FullName)
-
-            # Build the list of proposed changes (property, old value, new value)
-            $Changes = @()
+            $Changes  = @()
 
             if ($RemapTarget) {
                 $old = $Shortcut.TargetPath
                 $new = Convert-DrivePath $old
-                if ($new) { $Changes += [pscustomobject]@{ Property = 'TargetPath'; Old = $old; New = $new } }
+                if ($null -ne $new) { $Changes += [pscustomobject]@{ Property = 'TargetPath'; Old = $old; New = $new } }
             }
             if ($RemapWorkingDirectory) {
                 $old = $Shortcut.WorkingDirectory
                 $new = Convert-DrivePath $old
-                if ($new) { $Changes += [pscustomobject]@{ Property = 'WorkingDirectory'; Old = $old; New = $new } }
+                if ($null -ne $new) { $Changes += [pscustomobject]@{ Property = 'WorkingDirectory'; Old = $old; New = $new } }
             }
             if ($RemapIcon) {
                 $old = $Shortcut.IconLocation
                 $new = Convert-IconLocation $old
-                if ($new) { $Changes += [pscustomobject]@{ Property = 'IconLocation'; Old = $old; New = $new } }
+                if ($null -ne $new) { $Changes += [pscustomobject]@{ Property = 'IconLocation'; Old = $old; New = $new } }
             }
 
             if ($Changes.Count -eq 0) {
@@ -400,7 +510,7 @@ try {
                     [string]::IsNullOrWhiteSpace($Shortcut.WorkingDirectory) -and
                     [string]::IsNullOrWhiteSpace($Shortcut.IconLocation)) {
                     $script:Skipped++
-                    Add-LogRow $File.FullName '-' '' '' 'Skipped (empty/unsupported)'
+                    [void](Add-LogRow $File.FullName '-' '' '' 'Skipped (empty/unsupported)')
                     Write-WarningLog "Empty/unsupported shortcut (e.g. special shell object)."
                 } else {
                     $script:Unchanged++
@@ -421,7 +531,7 @@ try {
 
             if ($DryRun) {
                 $script:WouldUpdate++
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New 'DryRun' }
+                foreach ($c in $Changes) { [void](Add-LogRow $File.FullName $c.Property $c.Old $c.New 'DryRun') }
                 Write-WarningLog "Dry run: update not applied."
                 Write-Host ""
                 continue
@@ -435,10 +545,15 @@ try {
                 Written    = $File.LastWriteTimeUtc
                 Accessed   = $File.LastAccessTimeUtc
             }
-            $BackupPath = Backup-Shortcut $File
-            if (-not $BackupPath) {
+            $MetaSummary = Get-MetadataFields $Meta
+            $BackupInfo  = Backup-Shortcut -File $File -Meta $Meta
+
+            if ($null -eq $BackupInfo) {
                 $script:Failed++
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "BackupFailed - shortcut NOT modified ($($script:LastBackupError))" ([System.IO.Path]::GetFileName($script:LastBackupPath)) }
+                $attemptedName = if ($script:LastBackupPath) { [System.IO.Path]::GetFileName($script:LastBackupPath) } else { '' }
+                foreach ($c in $Changes) {
+                    [void](Add-LogRow $File.FullName $c.Property $c.Old $c.New "BackupFailed - shortcut NOT modified ($($script:LastBackupError))" $attemptedName $MetaSummary)
+                }
                 Add-ErrorEntry 'BACKUP FAILED (shortcut not modified)' $File.FullName "$($script:LastBackupError); attempted backup: $($script:LastBackupPath)"
                 Write-ErrorLog "Backup failed. Shortcut was NOT modified."
                 Write-Host ""
@@ -461,12 +576,27 @@ try {
                 }
             }
             catch {
-                $Problem = "Save error: $($_.Exception.Message)"
+                $Problem = "Save/verification error: $($_.Exception.Message)"
             }
 
-            if (-not $Problem) {
+            if ($null -eq $Problem) {
                 $script:Updated++
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New 'Updated' ([System.IO.Path]::GetFileName($BackupPath)) }
+
+                # Release the verify handle, then put the original attributes/timestamps back
+                Release-ComObject $Verify
+                $Verify = $null
+                $Status = 'Updated'
+                try {
+                    Set-FileMetadata -Path $File.FullName -Meta $Meta
+                }
+                catch {
+                    $Status = "Updated (timestamps/attributes not reapplied: $($_.Exception.Message))"
+                    Write-WarningLog "Updated, but original timestamps/attributes could not be reapplied: $($_.Exception.Message)"
+                }
+
+                foreach ($c in $Changes) {
+                    [void](Add-LogRow $File.FullName $c.Property $c.Old $c.New $Status $BackupInfo.Name $MetaSummary)
+                }
                 Write-Success "Shortcut successfully updated."
                 Write-Host ""
                 continue
@@ -478,52 +608,77 @@ try {
             Add-ErrorEntry 'SAVE/VERIFY FAILED' $File.FullName $Problem
             Write-Info "Restoring original shortcut from backup..."
 
-            if (Restore-Shortcut $File $BackupPath $Meta) {
+            if (Restore-Shortcut -File $File -BackupPath $BackupInfo.Path -Meta $Meta) {
                 $script:RolledBack++
                 Add-ErrorEntry 'ROLLED BACK (original restored)' $File.FullName $Problem
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "RolledBack ($Problem)" ([System.IO.Path]::GetFileName($BackupPath)) }
+                foreach ($c in $Changes) {
+                    [void](Add-LogRow $File.FullName $c.Property $c.Old $c.New "RolledBack ($Problem)" $BackupInfo.Name $MetaSummary)
+                }
                 Write-WarningLog "Original shortcut restored."
             }
             else {
                 $script:RollbackFailed++
-                Add-ErrorEntry 'ROLLBACK FAILED (restore manually)' $File.FullName "Backup: $BackupPath. Restore error: $($script:LastRestoreError). Original problem: $Problem"
-                foreach ($c in $Changes) { Add-LogRow $File.FullName $c.Property $c.Old $c.New "ROLLBACK FAILED - restore manually ($Problem)" ([System.IO.Path]::GetFileName($BackupPath)) }
-                Write-ErrorLog "ROLLBACK FAILED. Restore manually from: $BackupPath"
+                Add-ErrorEntry 'ROLLBACK FAILED (restore manually)' $File.FullName "Backup: $($BackupInfo.Path). Restore error: $($script:LastRestoreError). Original problem: $Problem"
+                foreach ($c in $Changes) {
+                    [void](Add-LogRow $File.FullName $c.Property $c.Old $c.New "ROLLBACK FAILED - restore manually ($Problem)" $BackupInfo.Name $MetaSummary)
+                }
+                Write-ErrorLog "ROLLBACK FAILED. Restore manually from: $($BackupInfo.Path)"
             }
             Write-Host ""
         }
         catch {
             $script:Failed++
-            Add-LogRow $File.FullName '-' '' '' "Error: $($_.Exception.Message)"
-            Add-ErrorEntry 'PROCESSING ERROR' $File.FullName $_.Exception.Message
+            $message = $_.Exception.Message
+            [void](Add-LogRow $File.FullName '-' '' '' "ProcessingError: $message")
+            Add-ErrorEntry 'PROCESSING ERROR' $File.FullName $message
             Write-ErrorLog "Could not process shortcut."
-            Write-Host "       $($_.Exception.Message)"
+            Write-Host "       $message"
             Write-Host ""
+        }
+        finally {
+            Release-ComObject $Verify
+            Release-ComObject $Shortcut
         }
     }
 }
 catch {
-    Write-ErrorLog "Unexpected error during scan: $($_.Exception.Message)"
-    Add-LogRow '-' 'FatalError' '' '' $_.Exception.Message
-    Add-ErrorEntry 'FATAL ERROR' '-' $_.Exception.Message
+    $message = $_.Exception.Message
+    Write-ErrorLog "Unexpected error during scan: $message"
+    [void](Add-LogRow '-' 'FatalError' '' '' $message)
+    Add-ErrorEntry 'FATAL ERROR' '-' $message
 }
 finally {
-    if ($Shell) {
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($Shell)
-    }
-    if ($script:LogWriter) {
-        $script:LogWriter.Flush()
-        $script:LogWriter.Close()
-    }
-    if ($script:ErrWriter) {
-        $script:ErrWriter.Flush()
-        $script:ErrWriter.Close()
+    Release-ComObject $Shell
+
+    $writerChecks = @(
+        @{ Writer = $script:LogWriter;      Flag = 'Log' }
+        @{ Writer = $script:ManifestWriter; Flag = 'Manifest' }
+        @{ Writer = $script:ErrWriter;      Flag = 'ErrorLog' }
+    )
+    foreach ($entry in $writerChecks) {
+        $w = $entry.Writer
+        if ($null -ne $w) {
+            try {
+                $w.Flush()
+                $w.Dispose()
+            }
+            catch {
+                $errMsg = $_.Exception.Message
+                Write-ErrorLog "Could not close $($entry.Flag) cleanly: $errMsg"
+                switch ($entry.Flag) {
+                    'Log'      { $script:LogWriteFailed = $true;      $script:LogWriteError      = $errMsg }
+                    'Manifest' { $script:ManifestWriteFailed = $true; $script:ManifestWriteError = $errMsg }
+                    'ErrorLog' { $script:ErrorLogWriteFailed = $true; $script:ErrorLogWriteError = $errMsg }
+                }
+            }
+        }
     }
 }
 
 # ---------------- SUMMARY ----------------
 
-$Elapsed = (Get-Date) - $StartTime
+$Elapsed     = (Get-Date) - $StartTime
+$ElapsedText = '{0:D2}:{1:D2}:{2:D2}' -f [int][Math]::Floor($Elapsed.TotalHours), $Elapsed.Minutes, $Elapsed.Seconds
 
 Write-Host ""
 Write-Host "========================================"
@@ -549,21 +704,25 @@ Write-Host "  ROLLBACK FAILED:    $script:RollbackFailed" -ForegroundColor Red
 Write-Host "Inaccessible paths:   $script:ScanErrors" -ForegroundColor Yellow
 
 Write-Host ""
-Write-Host "CSV log:              $LogPath (includes original-to-backup filename mapping)"
+Write-Host "CSV log:              $LogPath"
+Write-Host "Backup manifest:      $ManifestPath"
 if ($script:ErrorEntries -gt 0) {
     Write-Host "Error log:            $ErrorPath ($($script:ErrorEntries) entries)" -ForegroundColor Red
 }
 if (-not $DryRun -and ($script:Updated + $script:Failed) -gt 0) {
     Write-Host "Backups:              $BackupDir"
 }
-Write-Host "Elapsed time:         $($Elapsed.ToString('hh\:mm\:ss'))"
+Write-Host "Elapsed time:         $ElapsedText"
 Write-Host "========================================"
 
+if ($script:LogWriteFailed)      { Write-ErrorLog "CSV logging encountered an error: $script:LogWriteError" }
+if ($script:ManifestWriteFailed) { Write-ErrorLog "Backup manifest encountered an error: $script:ManifestWriteError" }
+if ($script:ErrorLogWriteFailed) { Write-ErrorLog "Error logging encountered an error: $script:ErrorLogWriteError" }
 if ($script:ScanErrors -gt 0) {
     Write-WarningLog "Some folders could not be scanned; shortcuts inside them were NOT processed. See the CSV log."
 }
 if ($script:RollbackFailed -gt 0) {
-    Write-ErrorLog "One or more shortcuts could not be restored automatically. See the CSV log."
+    Write-ErrorLog "One or more shortcuts could not be restored automatically. Use backup-manifest.csv for recovery."
 }
 if ($DryRun) {
     Write-WarningLog "Dry run completed. No shortcuts were modified."
@@ -572,7 +731,7 @@ if ($DryRun) {
 
 Write-Host ""
 
-# Exit code: 2 = rollback failed, 1 = failures or inaccessible folders, 0 = clean
-if     ($script:RollbackFailed -gt 0) { exit 2 }
-elseif ($script:Failed -gt 0 -or $script:ScanErrors -gt 0) { exit 1 }
-else                                  { exit 0 }
+if ($script:RollbackFailed -gt 0) { exit 2 }
+elseif ($script:Failed -gt 0 -or $script:ScanErrors -gt 0 -or
+        $script:LogWriteFailed -or $script:ManifestWriteFailed -or $script:ErrorLogWriteFailed) { exit 1 }
+else { exit 0 }
