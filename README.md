@@ -113,4 +113,4 @@ This makes the script usable from scheduled tasks or other automation.
 
 ## License
 
-Add your license here (for example, MIT).
+TBD
